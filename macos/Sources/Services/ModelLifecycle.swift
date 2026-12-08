@@ -1,4 +1,5 @@
 import CoreML
+import FluidAudio
 import Foundation
 @preconcurrency import WhisperKit
 
@@ -27,12 +28,33 @@ enum ModelState: Equatable {
 }
 
 enum ModelLifecycle {
+    static let parakeetVariant = "parakeet-v3"
     static let hubRepoPath = "models/argmaxinc/whisperkit-coreml"
     static let requiredModelNames = ["MelSpectrogram", "AudioEncoder", "TextDecoder"]
 
     static func displayName(for variant: String) -> String {
-        guard let first = variant.first else { return variant }
-        return first.uppercased() + variant.dropFirst()
+        switch variant {
+        case "tiny": "OpenAI Whisper Tiny"
+        case "base": "OpenAI Whisper Base"
+        case "small": "OpenAI Whisper Small"
+        case "medium": "OpenAI Whisper Medium"
+        case parakeetVariant: "NVIDIA Parakeet TDT 0.6B v3"
+        default: variant
+        }
+    }
+
+    static func pickerLabel(for variant: String) -> String {
+        let name = displayName(for: variant)
+        let size: String? = switch variant {
+        case "tiny": "75 MB"
+        case "base": "142 MB"
+        case "small": "466 MB"
+        case "medium": "1.5 GB"
+        case parakeetVariant: "485 MB"
+        default: nil
+        }
+        guard let size else { return name }
+        return "\(name) (~\(size))"
     }
 
     static func folderName(for variant: String) -> String {
@@ -40,7 +62,11 @@ enum ModelLifecycle {
     }
 
     static func modelFolder(for variant: String, modelsDirectory: URL) -> URL {
-        modelsDirectory
+        if variant == parakeetVariant {
+            let folderName = AsrModels.defaultCacheDirectory(for: .v3).lastPathComponent
+            return modelsDirectory.appendingPathComponent(folderName, isDirectory: true)
+        }
+        return modelsDirectory
             .appendingPathComponent(hubRepoPath)
             .appendingPathComponent(folderName(for: variant))
     }
@@ -58,6 +84,9 @@ enum ModelLifecycle {
         fileExists: (URL) -> Bool = { defaultFileExists($0) }
     ) -> Bool {
         let folder = modelFolder(for: variant, modelsDirectory: modelsDirectory)
+        if variant == parakeetVariant {
+            return AsrModels.modelsExist(at: folder, version: .v3)
+        }
         return requiredModelNames.allSatisfy { name in
             compiledModelIsComplete(named: name, in: folder, fileExists: fileExists)
         }
@@ -86,16 +115,16 @@ enum ModelLifecycle {
         modelsDirectory: URL,
         removeItem: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
     ) {
-        for url in [
-            modelFolder(for: variant, modelsDirectory: modelsDirectory),
-            hubCacheFolder(for: variant, modelsDirectory: modelsDirectory),
-        ] {
-            try? removeItem(url)
+        try? removeItem(modelFolder(for: variant, modelsDirectory: modelsDirectory))
+        if variant != parakeetVariant {
+            try? removeItem(hubCacheFolder(for: variant, modelsDirectory: modelsDirectory))
         }
     }
 
     static func isBrokenInstallError(_ error: Error) -> Bool {
         if case WhisperError.modelsUnavailable = error { return true }
+        if case AsrModelsError.modelNotFound = error { return true }
+        if case AsrModelsError.loadingFailed = error { return true }
         return (error as NSError).domain == MLModelErrorDomain
     }
 

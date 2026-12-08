@@ -196,10 +196,9 @@ struct SettingsView: View {
 
         Section {
             Picker(selection: $transcription.selectedModel) {
-                Text("Tiny (~75 MB)").tag("tiny")
-                Text("Base (~142 MB)").tag("base")
-                Text("Small (~466 MB)").tag("small")
-                Text("Medium (~1.5 GB)").tag("medium")
+                ForEach(TranscriptionService.availableModels, id: \.self) { variant in
+                    Text(ModelLifecycle.pickerLabel(for: variant)).tag(variant)
+                }
             } label: {
                 Label("Model", systemImage: "cpu")
             }
@@ -227,6 +226,8 @@ struct SettingsView: View {
             }
         } header: {
             Text("Transcription")
+        } footer: {
+            Text("Models download on first use. Your audio and transcripts stay on this Mac.")
         }
 
         Section {
@@ -443,7 +444,7 @@ struct SettingsView: View {
                 Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")")
                     .foregroundStyle(.secondary)
             }
-            Text("Free, local voice-to-text powered by WhisperKit.")
+            Text("Free, local voice-to-text powered by WhisperKit and FluidAudio.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         } header: {

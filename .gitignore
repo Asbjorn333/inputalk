@@ -16,3 +16,4 @@ web/.next/
 web/.vercel/
 web/node_modules/
 .vercel
+macos/dist-local/

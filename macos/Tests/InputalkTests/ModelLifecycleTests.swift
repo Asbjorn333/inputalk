@@ -69,7 +69,7 @@ final class ModelLifecycleTests: XCTestCase {
                 loaded: "base",
                 isPreparing: true
             ),
-            "Preparing Small - using Base"
+            "Preparing OpenAI Whisper Small - using OpenAI Whisper Base"
         )
         XCTAssertNil(
             ModelLifecycle.recordingPrepareNotice(
@@ -83,7 +83,7 @@ final class ModelLifecycleTests: XCTestCase {
     func testRecordingBlocksWhenNoModelIsLoaded() {
         XCTAssertEqual(
             ModelLifecycle.recordingBlockMessage(selected: "small", loaded: nil),
-            "Small isn't ready yet."
+            "OpenAI Whisper Small isn't ready yet."
         )
         XCTAssertNil(
             ModelLifecycle.recordingPrepareNotice(

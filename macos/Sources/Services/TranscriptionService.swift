@@ -1,4 +1,5 @@
 @preconcurrency import WhisperKit
+import FluidAudio
 import Foundation
 
 @MainActor
@@ -6,13 +7,26 @@ class TranscriptionService: ObservableObject {
     @Published var modelState: ModelState = .unloaded
     @Published var selectedModel: String {
         didSet {
-            UserDefaults.standard.set(selectedModel, forKey: "selectedModel")
+            defaults.set(selectedModel, forKey: "selectedModel")
         }
     }
 
-    let availableModels = ["tiny", "base", "small", "medium"]
+    static let availableModels = {
+        #if arch(arm64)
+        ["tiny", "base", "small", "medium", ModelLifecycle.parakeetVariant]
+        #else
+        ["tiny", "base", "small", "medium"]
+        #endif
+    }()
 
-    private var whisperKit: WhisperKit?
+    private enum Backend {
+        case whisper(WhisperKit)
+        case parakeet(AsrManager)
+    }
+
+    private let defaults: UserDefaults
+    private let modelStorage: URL
+    private var backend: Backend?
     private var loadedModel: String?
     private var loadGeneration = 0
     private var loadTask: Task<Void, Never>?
@@ -28,7 +42,7 @@ class TranscriptionService: ObservableObject {
 
     /// Total size of downloaded models on disk.
     var modelsDiskUsage: String {
-        let url = Self.modelsDirectory
+        let url = modelStorage
         guard FileManager.default.fileExists(atPath: url.path) else { return "0 MB" }
         let bytes = (try? FileManager.default.allocatedSizeOfDirectory(at: url)) ?? 0
         return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
@@ -46,8 +60,11 @@ class TranscriptionService: ObservableObject {
         )
     }
 
-    init() {
-        self.selectedModel = UserDefaults.standard.string(forKey: "selectedModel") ?? "base"
+    init(modelsDirectory: URL = TranscriptionService.modelsDirectory, defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.modelStorage = modelsDirectory
+        let storedModel = defaults.string(forKey: "selectedModel") ?? "base"
+        self.selectedModel = Self.availableModels.contains(storedModel) ? storedModel : "base"
     }
 
     func loadModel() async {
@@ -65,11 +82,11 @@ class TranscriptionService: ObservableObject {
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
-        whisperKit = nil
+        backend = nil
         loadedModel = nil
         prewarmedVariants = []
         modelState = .unloaded
-        try? FileManager.default.removeItem(at: Self.modelsDirectory)
+        try? FileManager.default.removeItem(at: modelStorage)
     }
 
     private func isLatest(_ generation: Int) -> Bool {
@@ -82,7 +99,7 @@ class TranscriptionService: ObservableObject {
     }
 
     private func discardInstall(_ variant: String) {
-        ModelLifecycle.removeInstall(variant: variant, modelsDirectory: Self.modelsDirectory)
+        ModelLifecycle.removeInstall(variant: variant, modelsDirectory: modelStorage)
         prewarmedVariants.remove(variant)
     }
 
@@ -97,7 +114,7 @@ class TranscriptionService: ObservableObject {
             try checkCurrent(generation)
 
             if ModelLifecycle.shouldReuseLoadedModel(selected: variant, loaded: loadedModel),
-                whisperKit != nil
+                backend != nil
             {
                 modelState = .ready
                 return
@@ -105,28 +122,28 @@ class TranscriptionService: ObservableObject {
 
             modelState = .checking
             try? FileManager.default.createDirectory(
-                at: Self.modelsDirectory, withIntermediateDirectories: true)
+                at: modelStorage, withIntermediateDirectories: true)
 
             let checkStart = CFAbsoluteTimeGetCurrent()
             let needsDownload = ModelLifecycle.shouldDownload(
                 variant: variant,
-                modelsDirectory: Self.modelsDirectory
+                modelsDirectory: modelStorage
             )
             let checkMs = (CFAbsoluteTimeGetCurrent() - checkStart) * 1000
             var modelFolder = ModelLifecycle.modelFolder(
                 for: variant,
-                modelsDirectory: Self.modelsDirectory
+                modelsDirectory: modelStorage
             )
 
             if !needsDownload {
                 do {
-                    let prepared = try await prepareKit(
+                    let prepared = try await prepareBackend(
                         modelFolder: modelFolder,
                         variant: variant,
                         generation: generation
                     )
                     try checkCurrent(generation)
-                    whisperKit = prepared.kit
+                    backend = prepared.backend
                     loadedModel = variant
                     modelState = .ready
                     logModelLoad(
@@ -149,23 +166,31 @@ class TranscriptionService: ObservableObject {
             try checkCurrent(generation)
             modelState = .downloading(progress: 0)
             let downloadStart = CFAbsoluteTimeGetCurrent()
-            let progressCallback: @Sendable (Progress) -> Void = { [weak self] progress in
-                let fraction = progress.fractionCompleted
+            let reportProgress: @Sendable (Double) -> Void = { [weak self] fraction in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isLatest(generation) else { return }
+                    guard let self, self.isLatest(generation), case .downloading = self.modelState else { return }
                     self.modelState = .downloading(progress: fraction)
                 }
             }
-            modelFolder = try await WhisperKit.download(
-                variant: variant,
-                downloadBase: Self.modelsDirectory,
-                progressCallback: progressCallback
-            )
+            if variant == ModelLifecycle.parakeetVariant {
+                modelFolder = try await AsrModels.download(to: modelFolder, version: .v3) {
+                    reportProgress($0.fractionCompleted)
+                }
+            } else {
+                let progressCallback: @Sendable (Progress) -> Void = { progress in
+                    reportProgress(progress.fractionCompleted)
+                }
+                modelFolder = try await WhisperKit.download(
+                    variant: variant,
+                    downloadBase: modelStorage,
+                    progressCallback: progressCallback
+                )
+            }
             let downloadMs = (CFAbsoluteTimeGetCurrent() - downloadStart) * 1000
 
             try checkCurrent(generation)
 
-            let prepared = try await prepareKit(
+            let prepared = try await prepareBackend(
                 modelFolder: modelFolder,
                 variant: variant,
                 generation: generation
@@ -173,7 +198,7 @@ class TranscriptionService: ObservableObject {
 
             try checkCurrent(generation)
 
-            whisperKit = prepared.kit
+            backend = prepared.backend
             loadedModel = variant
             modelState = .ready
             logModelLoad(
@@ -196,11 +221,18 @@ class TranscriptionService: ObservableObject {
         }
     }
 
-    private func prepareKit(
+    private func prepareBackend(
         modelFolder: URL,
         variant: String,
         generation: Int
-    ) async throws -> (kit: WhisperKit, prewarmS: Double?, loadS: Double) {
+    ) async throws -> (backend: Backend, prewarmS: Double?, loadS: Double) {
+        if variant == ModelLifecycle.parakeetVariant {
+            modelState = .loading
+            let loadStart = CFAbsoluteTimeGetCurrent()
+            let manager = try await Self.loadLocalParakeet(from: modelFolder)
+            return (.parakeet(manager), nil, CFAbsoluteTimeGetCurrent() - loadStart)
+        }
+
         let kit = try await WhisperKit(
             modelFolder: modelFolder.path,
             verbose: false,
@@ -234,7 +266,13 @@ class TranscriptionService: ObservableObject {
         try await kit.loadModels()
         try checkCurrent(generation)
         let loadS = CFAbsoluteTimeGetCurrent() - loadStart
-        return (kit, prewarmS, loadS)
+        return (.whisper(kit), prewarmS, loadS)
+    }
+
+    @concurrent
+    private static func loadLocalParakeet(from folder: URL) async throws -> AsrManager {
+        // Load compiled Core ML models from disk without resolving a remote repository.
+        AsrManager(models: try AsrModels.loadLocal(from: folder, version: .v3))
     }
 
     private func logModelLoad(
@@ -254,7 +292,7 @@ class TranscriptionService: ObservableObject {
     /// Wait until a usable model is in memory. If one is already loaded, returns
     /// immediately even when a different variant is still preparing.
     func waitUntilReady() async throws {
-        if whisperKit != nil { return }
+        if backend != nil { return }
 
         switch modelState {
         case .unloaded, .error:
@@ -263,7 +301,7 @@ class TranscriptionService: ObservableObject {
             break
         }
 
-        while whisperKit == nil {
+        while backend == nil {
             if case .error(let msg) = modelState {
                 throw TranscriptionError.modelLoadFailed(msg)
             }
@@ -275,27 +313,31 @@ class TranscriptionService: ObservableObject {
     func transcribe(audioSamples: [Float]) async throws -> String {
         try await waitUntilReady()
 
-        guard let kit = whisperKit else {
+        guard let backend else {
             throw TranscriptionError.modelNotReady
         }
 
-        let options = DecodingOptions(
-            task: .transcribe,
-            temperature: 0.0,
-            usePrefillPrompt: true,
-            usePrefillCache: true,
-            wordTimestamps: false,
-            suppressBlank: true
-        )
+        let text: String
+        switch backend {
+        case .whisper(let kit):
+            let options = DecodingOptions(
+                task: .transcribe,
+                temperature: 0.0,
+                usePrefillPrompt: true,
+                usePrefillCache: true,
+                wordTimestamps: false,
+                suppressBlank: true
+            )
+            let results = try await kit.transcribe(audioArray: audioSamples, decodeOptions: options)
+            text = results.map { $0.text }.joined(separator: " ")
 
-        let results = try await kit.transcribe(
-            audioArray: audioSamples,
-            decodeOptions: options
-        )
+        case .parakeet(let manager):
+            var decoderState = try TdtDecoderState()
+            text = try await manager.transcribe(audioSamples, decoderState: &decoderState).text
+        }
 
-        let text = results.map { $0.text }.joined(separator: " ")
-        let removeFillerWords = UserDefaults.standard.object(forKey: "removeFillerWords") == nil
-            || UserDefaults.standard.bool(forKey: "removeFillerWords")
+        let removeFillerWords = defaults.object(forKey: "removeFillerWords") == nil
+            || defaults.bool(forKey: "removeFillerWords")
         return TranscriptionPostProcessor.process(
             text,
             removeFillerWords: removeFillerWords

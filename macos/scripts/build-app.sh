@@ -26,6 +26,20 @@ BUNDLE_ID="com.inputalk.app"
 DIST_DIR="dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 UNIVERSAL="${UNIVERSAL:-true}"
+SWIFT_BUILD_OPTIONS=()
+if [ -n "${SDKROOT:-}" ]; then
+    SWIFT_BUILD_OPTIONS+=(--sdk "$SDKROOT")
+fi
+LOCAL_BUILD=false
+if [ "${1:-}" = "--local" ]; then
+    LOCAL_BUILD=true
+    DIST_DIR="dist-local"
+    APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+    UNIVERSAL=false
+    unset CODE_SIGN_IDENTITY
+fi
+
+cd "$PROJECT_DIR"
 
 echo -e "${BLUE}Building $APP_NAME...${NC}"
 
@@ -34,17 +48,15 @@ echo -e "${BLUE}Cleaning previous builds...${NC}"
 rm -rf "$DIST_DIR"
 mkdir -p "$DIST_DIR"
 
-cd "$PROJECT_DIR"
-
 # Build release binary
 if [ "$UNIVERSAL" = "true" ]; then
     echo -e "${BLUE}Building release binary (universal)...${NC}"
-    swift build -c release --arch arm64 --arch x86_64
+    swift build "${SWIFT_BUILD_OPTIONS[@]}" -c release --arch arm64 --arch x86_64
     BUILD_DIR=".build/apple/Products/Release"
 else
     echo -e "${BLUE}Building release binary (host arch only)...${NC}"
-    swift build -c release
-    BUILD_DIR="$(swift build -c release --show-bin-path)"
+    swift build "${SWIFT_BUILD_OPTIONS[@]}" -c release
+    BUILD_DIR="$(swift build "${SWIFT_BUILD_OPTIONS[@]}" -c release --show-bin-path)"
 fi
 
 # Verify binary was created
@@ -62,21 +74,27 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 # Copy binary
 cp "$BUILD_DIR/Inputalk" "$APP_BUNDLE/Contents/MacOS/Inputalk"
 
-# Copy Info.plist and stamp a monotonic build number for Sparkle.
-GIT_BUILD_NUMBER=$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")
-if [ -z "$GIT_BUILD_NUMBER" ] || [ "$GIT_BUILD_NUMBER" = "0" ]; then
-    GIT_BUILD_NUMBER=1
-fi
+# Copy Info.plist and stamp a monotonic build number for Sparkle releases.
 cp "Resources/Info.plist" "$APP_BUNDLE/Contents/"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GIT_BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
-echo -e "${BLUE}Build number:${NC} $GIT_BUILD_NUMBER"
-
-# Copy resource bundle if it exists (contains bundled resources)
-RESOURCE_BUNDLE="$BUILD_DIR/Inputalk_Inputalk.bundle"
-if [ -d "$RESOURCE_BUNDLE" ]; then
-    echo -e "${BLUE}Copying resource bundle...${NC}"
-    cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
+if [ "$LOCAL_BUILD" = "true" ]; then
+    /usr/libexec/PlistBuddy -c "Delete :SUFeedURL" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Delete :SUPublicEDKey" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
+    BUILD_NUMBER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP_BUNDLE/Contents/Info.plist")
+else
+    BUILD_NUMBER=$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")
+    if [ -z "$BUILD_NUMBER" ] || [ "$BUILD_NUMBER" = "0" ]; then
+        BUILD_NUMBER=1
+    fi
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
 fi
+echo -e "${BLUE}Build number:${NC} $BUILD_NUMBER"
+
+# Include SwiftPM resources used by the app and its dependencies.
+for RESOURCE_BUNDLE in "$BUILD_DIR"/*.bundle; do
+    if [ -d "$RESOURCE_BUNDLE" ]; then
+        cp -R "$RESOURCE_BUNDLE" "$APP_BUNDLE/Contents/Resources/"
+    fi
+done
 
 # Copy icon if it exists
 if [ -f "Resources/AppIcon.icns" ]; then

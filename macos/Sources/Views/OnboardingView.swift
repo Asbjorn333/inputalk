@@ -293,7 +293,7 @@ struct OnboardingView: View {
         switch transcription.modelState {
         case .ready:
             VStack(spacing: 12) {
-                Text("Model \"\(transcription.selectedModel)\" is ready")
+                Text("Model \"\(ModelLifecycle.displayName(for: transcription.selectedModel))\" is ready")
                     .font(.system(size: 13))
                     .foregroundStyle(Color.white.opacity(0.4))
 
@@ -307,7 +307,7 @@ struct OnboardingView: View {
             onboardingBusyStatus("Optimizing for this Mac...")
         case .downloading(let progress):
             onboardingProgressStatus(
-                "Downloading \"\(transcription.selectedModel)\" \(ModelLifecycle.percentText(from: progress))",
+                "Downloading \"\(ModelLifecycle.displayName(for: transcription.selectedModel))\" \(ModelLifecycle.percentText(from: progress))",
                 progress: progress
             )
         case .error(let msg):
@@ -382,7 +382,7 @@ struct OnboardingView: View {
                     )
                     OnboardingSummaryRow(
                         icon: "cpu",
-                        title: "Model: \(transcription.selectedModel)",
+                        title: "Model: \(ModelLifecycle.displayName(for: transcription.selectedModel))",
                         granted: transcription.modelState == .ready
                     )
                 }

@@ -2,7 +2,9 @@
 
 Free, open-source dictation for macOS. Hold your shortcut key, speak, release — text appears wherever your cursor is.
 
-No cloud. No API keys. No cost. Transcription runs entirely on your Mac via [WhisperKit](https://github.com/argmaxinc/WhisperKit).
+This fork of [Inputalk](https://github.com/sebi75/inputalk) adds NVIDIA Parakeet TDT 0.6B v3 on Apple Silicon and keeps the existing OpenAI Whisper models.
+
+No cloud. No API keys. No cost. Transcription runs entirely on your Mac via [WhisperKit](https://github.com/argmaxinc/WhisperKit) or [FluidAudio](https://github.com/FluidInference/FluidAudio).
 
 <p align="center">
   <img src="assets/demo.gif" alt="Inputalk demo" width="720" />
@@ -17,20 +19,21 @@ No cloud. No API keys. No cost. Transcription runs entirely on your Mac via [Whi
 
 ## Install
 
-Download the latest `.dmg` from [inputalk.com](https://inputalk.com).
+On Apple Silicon, download this fork’s app ZIP from GitHub Releases, unzip it, and drag Inputalk.app to Applications. To build it yourself or use Whisper on Intel, follow the build instructions below.
 
-Open the DMG, drag to Applications. On first launch, grant Microphone and Accessibility permissions when prompted.
+The app ZIP is ad-hoc signed. On first launch, grant Microphone and Accessibility access to the installed copy. macOS may ask for a fresh grant when you replace a differently signed version of Inputalk.
 
 ## Models
 
-Whisper models download on first use and run on Apple Neural Engine.
+Models download on first use and run offline once cached. Inputalk sends no audio or transcripts to the model host. Parakeet v3 uses the [FluidInference Core ML conversion](https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml) of NVIDIA’s model on Apple Silicon and supports English, Danish, and 23 other languages.
 
 | Model | Size | Speed | Quality |
 |-------|------|-------|---------|
-| tiny | 75 MB | ~10x realtime | Basic |
-| **base** | **142 MB** | **~7x realtime** | **Good (default)** |
-| small | 466 MB | ~4x realtime | Very good |
-| medium | 1.5 GB | ~2x realtime | Excellent |
+| OpenAI Whisper Tiny | 75 MB | ~10x realtime | Basic |
+| **OpenAI Whisper Base** | **142 MB** | **~7x realtime** | **Good (default)** |
+| OpenAI Whisper Small | 466 MB | ~4x realtime | Very good |
+| OpenAI Whisper Medium | 1.5 GB | ~2x realtime | Excellent |
+| NVIDIA Parakeet TDT 0.6B v3 | ~485 MB | — | Multilingual, Apple Silicon |
 
 Switch models in Settings. Model data is stored in `~/Library/Application Support/com.inputalk.app/Models/` and removed on uninstall.
 
@@ -41,6 +44,8 @@ Switch models in Settings. Model data is stored in `~/Library/Application Suppor
 
 ## Build from source
 
+Builds require Swift 6.2 or newer.
+
 ```bash
 cd macos
 ./scripts/run-dev.sh
@@ -49,6 +54,8 @@ cd macos
 That wraps the debug binary in **Inputalk Dev** (`com.inputalk.app.dev`), a separate app from the copy in `/Applications`. macOS otherwise attributes microphone and accessibility permission to the installed app, so the local binary cannot record. Grant those permissions to **Inputalk Dev** when prompted.
 
 `swift run` still compiles, but it launches a raw executable with no bundle identity. Do not use it when you need the microphone or global shortcut.
+
+To build a local app with update checks disabled, run `./scripts/build-app.sh --local` from `macos/`. Quit the installed copy before opening `macos/dist-local/Inputalk.app` so the two apps do not compete for the global shortcut.
 
 ### Release build (signed + notarized)
 
@@ -59,13 +66,9 @@ cd macos
 ./scripts/publish-release.sh  # publish to GitHub Releases (DMG + latest.json + appcast.xml)
 ```
 
-### Sparkle updates
+### Optional Sparkle updates
 
-Inputalk uses [Sparkle](https://sparkle-project.org/) for app updates. Versions 0.2.0 and
-later update themselves. 0.1.0 shipped without Sparkle, so anyone still on it must download
-the latest DMG once from [Releases](https://github.com/sebi75/inputalk/releases/latest). The DMG, the Sparkle
-`appcast.xml`, and the website `latest.json` manifest are all published as GitHub Release
-assets (no S3). Publishing uses the [`gh`](https://cli.github.com/) CLI.
+This fork ships with update checks disabled. To provide updates for a signed distribution, configure your own [Sparkle](https://sparkle-project.org/) feed and publish the DMG, `appcast.xml`, and `latest.json` with the [`gh`](https://cli.github.com/) CLI.
 
 Before publishing Sparkle updates, the maintainer must generate a Sparkle EdDSA key pair:
 
@@ -73,14 +76,7 @@ Before publishing Sparkle updates, the maintainer must generate a Sparkle EdDSA 
 generate_keys
 ```
 
-Add the printed public key to `macos/Resources/Info.plist` as `SUPublicEDKey`. Keep the
-private key secret; it is used by Sparkle's `sign_update` tool during release publishing.
-
-The appcast is served from the latest GitHub Release (matches `SUFeedURL` in `Info.plist`):
-
-```text
-https://github.com/sebi75/inputalk/releases/latest/download/appcast.xml
-```
+Add the printed public key to `macos/Resources/Info.plist` as `SUPublicEDKey`, and set `SUFeedURL` to your own appcast. Keep the private key in your keychain for Sparkle’s `sign_update` tool.
 
 `publish-release.sh` expects `sign_update` on `PATH`. If it lives elsewhere, set:
 
@@ -88,8 +84,7 @@ https://github.com/sebi75/inputalk/releases/latest/download/appcast.xml
 SPARKLE_SIGN_UPDATE=/path/to/sign_update ./scripts/publish-release.sh
 ```
 
-`build-app.sh` stamps `CFBundleVersion` from the git commit count at build time so Sparkle
-always gets a monotonically increasing build number.
+`build-app.sh` uses the Git commit count for release builds and the version in Info.plist for local builds.
 
 ## Project structure
 
