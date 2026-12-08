@@ -14,6 +14,7 @@ struct SettingsView: View {
     @AppStorage(Defaults.showInDock) private var showInDock = true
     @AppStorage(Defaults.pasteHistoryFromMenuBar) private var pasteHistoryFromMenuBar = true
     @AppStorage(Defaults.settingsPage) private var settingsPage = SettingsPage.dictation.rawValue
+    @AppStorage("historyStatsRange") private var historyStatsRange = TranscriptionHistoryRange.twoWeeks
 
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var shortcutEditor: ShortcutEditorModel?
@@ -22,6 +23,10 @@ struct SettingsView: View {
     @State private var copiedResetTask: Task<Void, Never>?
     @State private var entryPendingDeletion: TranscriptionHistoryEntry?
     @State private var showsClearHistoryConfirmation = false
+    @State private var historySearch = ""
+    @State private var historyLimit = Self.historyPageSize
+
+    private static let historyPageSize = 10
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,11 +54,11 @@ struct SettingsView: View {
             .formStyle(.grouped)
             .id(settingsPage)
         }
-        .frame(width: 400, height: 520)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             audioInputDevices.refresh()
             if settingsPage == SettingsPage.history.rawValue {
-                transcriptionHistory.refreshStatsIfNeeded()
+                transcriptionHistory.refreshStatsIfNeeded(for: historyStatsRange)
             }
         }
         .onChange(of: settingsPage) { _, page in
@@ -61,8 +66,11 @@ struct SettingsView: View {
                 audioInputDevices.refresh()
             }
             if page == SettingsPage.history.rawValue {
-                transcriptionHistory.refreshStatsIfNeeded()
+                transcriptionHistory.refreshStatsIfNeeded(for: historyStatsRange)
             }
+        }
+        .onChange(of: historyStatsRange) {
+            refreshHistoryStatsIfLooking()
         }
         .onChange(of: transcriptionHistory.entries) { _, _ in
             refreshHistoryStatsIfLooking()
@@ -111,6 +119,8 @@ struct SettingsView: View {
             Button("Clear History", role: .destructive) {
                 transcriptionHistory.clear()
                 copiedEntryID = nil
+                historySearch = ""
+                historyLimit = Self.historyPageSize
             }
         } message: {
             Text("This removes every saved transcript from this Mac.")
@@ -277,20 +287,9 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var historySections: some View {
-        if let stats = transcriptionHistory.stats, let wpm = stats.wordsPerMinute {
+        if let activity = transcriptionHistory.activity, activity.total.transcriptCount > 0 {
             Section {
-                HStack {
-                    Label("Talking rate", systemImage: "speedometer")
-                    Spacer()
-                    Text("\(Int(wpm.rounded())) wpm")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Label("Talk time", systemImage: "clock")
-                    Spacer()
-                    Text(TranscriptionHistoryStore.formatDuration(stats.durationSeconds))
-                        .foregroundStyle(.secondary)
-                }
+                HistoryStatisticsView(activity: activity, range: $historyStatsRange)
             } header: {
                 Text("Stats")
             }
@@ -306,36 +305,25 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        ForEach(transcriptionHistory.entries) { entry in
-                            HStack(alignment: .top, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(entry.text)
-                                        .font(.body)
-                                        .lineLimit(3)
-                                        .textSelection(.enabled)
-                                    historyCaption(for: entry)
-                                }
-                                Spacer(minLength: 8)
-                                Button(copiedEntryID == entry.id ? "Copied" : "Copy") {
-                                    copyHistoryEntry(entry)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(copiedEntryID == entry.id)
-                                Button("Delete", role: .destructive) {
-                                    entryPendingDeletion = entry
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            .padding(.vertical, 2)
-                        }
+                TranscriptSearchField(text: $historySearch)
+                    .frame(maxWidth: .infinity)
+                    .onChange(of: historySearch) {
+                        historyLimit = Self.historyPageSize
+                    }
+                let page = transcriptionHistory.historyPage(matching: historySearch, limit: historyLimit)
+                if page.entries.isEmpty {
+                    Text("No matching transcripts.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(page.entries) { entry in
+                        historyRow(for: entry)
                     }
                 }
-                .frame(maxHeight: 320)
-
+                if page.hasMore {
+                    Button("Show More") {
+                        historyLimit += Self.historyPageSize
+                    }
+                }
                 Button("Clear History", role: .destructive) {
                     showsClearHistoryConfirmation = true
                 }
@@ -349,6 +337,31 @@ struct SettingsView: View {
                     : "Menu bar History and Settings Copy only put text on the clipboard."
             )
         }
+    }
+
+    private func historyRow(for entry: TranscriptionHistoryEntry) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.text)
+                    .font(.body)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                historyCaption(for: entry)
+            }
+            Spacer(minLength: 8)
+            Button(copiedEntryID == entry.id ? "Copied" : "Copy") {
+                copyHistoryEntry(entry)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(copiedEntryID == entry.id)
+            Button("Delete", role: .destructive) {
+                entryPendingDeletion = entry
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 2)
     }
 
     // MARK: - General
@@ -457,7 +470,7 @@ struct SettingsView: View {
     private func refreshHistoryStatsIfLooking() {
         guard settingsPage == SettingsPage.history.rawValue else { return }
         guard NSApp.windows.contains(where: { $0.title == "Settings" && $0.isVisible }) else { return }
-        transcriptionHistory.refreshStatsIfNeeded()
+        transcriptionHistory.refreshStatsIfNeeded(for: historyStatsRange)
     }
 
     private func requestMicrophonePermission() {

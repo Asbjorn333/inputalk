@@ -20,11 +20,113 @@ struct TranscriptionStats: Equatable, Sendable {
     }
 }
 
+struct TranscriptionActivity: Equatable, Sendable {
+    var transcriptCount = 0
+    var wordCount = 0
+    var timed = TranscriptionStats(wordCount: 0, durationSeconds: 0)
+
+    mutating func record(_ entry: TranscriptionHistoryEntry) {
+        transcriptCount += 1
+        wordCount += entry.wordCount
+        if let duration = entry.durationSeconds, duration > 0 {
+            timed.durationSeconds += duration
+            timed.wordCount += entry.wordCount
+        }
+    }
+}
+
+enum TranscriptionHistoryRange: Int, CaseIterable, Sendable {
+    case week = 7
+    case twoWeeks = 14
+    case month = 30
+    case quarter = 90
+    case allTime = 0
+
+    var title: String {
+        self == .allTime ? "All time" : "\(rawValue) days"
+    }
+}
+
+struct TranscriptionHistoryActivity: Equatable, Sendable {
+    struct Bucket: Identifiable, Equatable, Sendable {
+        let date: Date
+        let activity: TranscriptionActivity
+
+        var id: Date { date }
+    }
+
+    let range: TranscriptionHistoryRange
+    let today: Date
+    let total: TranscriptionActivity
+    let selectedTotal: TranscriptionActivity
+    let buckets: [Bucket]
+    let bucketUnit: Calendar.Component
+    let period: DateInterval
+
+    init(
+        entries: [TranscriptionHistoryEntry],
+        endingOn date: Date,
+        calendar: Calendar,
+        range: TranscriptionHistoryRange = .twoWeeks
+    ) {
+        let today = calendar.startOfDay(for: date)
+        let start: Date
+        if range == .allTime, let oldest = entries.lazy.map(\.createdAt).min() {
+            start = min(today, calendar.startOfDay(for: oldest))
+        } else {
+            start = calendar.date(byAdding: .day, value: 1 - max(1, range.rawValue), to: today) ?? today
+        }
+        let end = calendar.date(byAdding: .day, value: 1, to: today) ?? today
+        let dayCount = calendar.dateComponents([.day], from: start, to: end).day ?? 1
+        let unit: Calendar.Component = switch dayCount {
+        case ...31: .day
+        case ...120: .weekOfYear
+        case ...730: .month
+        default: .year
+        }
+        let firstBucket = calendar.dateInterval(of: unit, for: start)?.start ?? start
+        let endOfLastBucket = calendar.dateInterval(of: unit, for: today)?.end ?? end
+
+        var totals = TranscriptionActivity()
+        var selected = TranscriptionActivity()
+        var byBucket: [Date: TranscriptionActivity] = [:]
+        for entry in entries {
+            totals.record(entry)
+            guard entry.createdAt >= start, entry.createdAt < end else { continue }
+            selected.record(entry)
+            if let bucket = calendar.dateInterval(of: unit, for: entry.createdAt)?.start {
+                byBucket[bucket, default: TranscriptionActivity()].record(entry)
+            }
+        }
+
+        var buckets: [Bucket] = []
+        var bucket = firstBucket
+        while bucket < endOfLastBucket {
+            buckets.append(Bucket(date: bucket, activity: byBucket[bucket] ?? TranscriptionActivity()))
+            guard let next = calendar.date(byAdding: unit, value: 1, to: bucket), next > bucket else { break }
+            bucket = next
+        }
+
+        self.range = range
+        self.today = today
+        total = totals
+        selectedTotal = range == .allTime ? totals : selected
+        self.buckets = buckets
+        bucketUnit = unit
+        period = DateInterval(start: firstBucket, end: endOfLastBucket)
+    }
+}
+
 @MainActor
 @Observable
 final class TranscriptionHistoryStore {
     private(set) var entries: [TranscriptionHistoryEntry] = []
-    private(set) var stats: TranscriptionStats?
+    private(set) var activity: TranscriptionHistoryActivity?
+
+    var stats: TranscriptionStats? {
+        guard let timed = activity?.total.timed, timed.durationSeconds > 0 else { return nil }
+        return timed
+    }
 
     private let handle = SQLiteHandle()
     private var database: OpaquePointer? { handle.db }
@@ -99,14 +201,24 @@ final class TranscriptionHistoryStore {
         guard !entries.isEmpty, execute("DELETE FROM transcripts") else { return }
         entries = []
         statsNeedRefresh = true
-        stats = nil
         refreshStatsIfNeeded()
     }
 
-    func refreshStatsIfNeeded() {
-        guard statsNeedRefresh else { return }
-        stats = fetchStats()
+    func refreshStatsIfNeeded(for requestedRange: TranscriptionHistoryRange? = nil) {
+        let now = Date()
+        let calendar = Calendar.current
+        let range = requestedRange ?? activity?.range ?? .twoWeeks
+        guard statsNeedRefresh || activity?.range != range || activity?.today != calendar.startOfDay(for: now)
+        else { return }
+        activity = TranscriptionHistoryActivity(entries: entries, endingOn: now, calendar: calendar, range: range)
         statsNeedRefresh = false
+    }
+
+    func historyPage(matching search: String, limit: Int) -> (entries: [TranscriptionHistoryEntry], hasMore: Bool) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = entries.lazy.filter { query.isEmpty || $0.text.localizedStandardContains(query) }
+        let page = Array(matches.prefix(limit + 1))
+        return (Array(page.prefix(limit)), page.count > limit)
     }
 
     func copyToPasteboard(_ entry: TranscriptionHistoryEntry) {
@@ -128,7 +240,7 @@ final class TranscriptionHistoryStore {
         text.split { $0.isWhitespace || $0.isNewline }.count
     }
 
-    static func formatDuration(_ seconds: TimeInterval) -> String {
+    nonisolated static func formatDuration(_ seconds: TimeInterval) -> String {
         let total = max(0, Int(seconds.rounded()))
         let hours = total / 3600
         let minutes = (total % 3600) / 60
@@ -216,28 +328,6 @@ final class TranscriptionHistoryStore {
             )
         }
         return loaded
-    }
-
-    private func fetchStats() -> TranscriptionStats? {
-        guard let database else { return nil }
-        let sql = """
-            SELECT SUM(word_count), SUM(duration_seconds)
-            FROM transcripts
-            WHERE duration_seconds IS NOT NULL
-            """
-        var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
-            let statement
-        else { return nil }
-        defer { sqlite3_finalize(statement) }
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
-        if sqlite3_column_type(statement, 1) == SQLITE_NULL {
-            return nil
-        }
-        let words = Int(sqlite3_column_int64(statement, 0))
-        let duration = sqlite3_column_double(statement, 1)
-        guard duration > 0 else { return nil }
-        return TranscriptionStats(wordCount: words, durationSeconds: duration)
     }
 
     private func insert(

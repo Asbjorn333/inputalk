@@ -838,14 +838,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func showSettings() {
         if settingsWindow == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 400, height: 560),
-                styleMask: [.titled, .closable],
+                contentRect: NSRect(x: 0, y: 0, width: 760, height: 680),
+                styleMask: [.titled, .closable, .resizable],
                 backing: .buffered,
                 defer: false
             )
             window.title = "Settings"
             window.titlebarAppearsTransparent = true
-            window.center()
             window.contentView = NSHostingView(
                 rootView: SettingsView()
                     .environmentObject(transcriptionService)
@@ -855,6 +854,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     .environment(audioInputDevices)
                     .environment(transcriptionHistory)
             )
+            window.contentMinSize = NSSize(width: 560, height: 460)
+            window.center()
             window.isReleasedWhenClosed = false
             window.delegate = self
             settingsWindow = window
@@ -862,8 +863,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         NSApp.setActivationPolicy(.regular)
         applyDevelopmentDockBadge()
-        settingsWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
     }
 
     func showOnboarding() {
